@@ -161,7 +161,7 @@ bool mbReadBits(uint8_t functionCode, uint16_t address, uint16_t count,
 
   uint8_t byteCount = 0;
   if (!mbReadExact(&byteCount, 1, MB_TIMEOUT_MS)) { errMsg = "timeout(bytecount)"; return false; }
-  uint8_t data[8]; // up to 23 bits -> 3 bytes; 8 gives headroom
+  uint8_t data[64]; // headroom for up to 512 bits (REST reads can ask for more than the 23-point X/Y blocks)
   if (byteCount == 0 || byteCount > sizeof(data)) { errMsg = "bad byte count"; return false; }
   if (!mbReadExact(data, byteCount, MB_TIMEOUT_MS)) { errMsg = "timeout(data)"; return false; }
 
@@ -201,7 +201,48 @@ bool mbReadRegisters(uint16_t address, uint16_t count, uint16_t *regsOut, String
   uint8_t byteCount = 0;
   if (!mbReadExact(&byteCount, 1, MB_TIMEOUT_MS)) { errMsg = "timeout(bytecount)"; return false; }
   if (byteCount != count * 2) { errMsg = "unexpected byte count"; return false; }
-  uint8_t data[64]; // D_COUNT(17)*2 = 34 bytes, headroom to 64
+  uint8_t data[250]; // headroom for the Modbus-spec max of 125 registers (250 bytes) for REST reads
+  if (byteCount > sizeof(data)) { errMsg = "response too large"; return false; }
+  if (!mbReadExact(data, byteCount, MB_TIMEOUT_MS)) { errMsg = "timeout(data)"; return false; }
+
+  for (uint16_t i = 0; i < count; i++) {
+    regsOut[i] = (data[2 * i] << 8) | data[2 * i + 1];
+  }
+  return true;
+}
+
+// Reads `count` input registers (FC04) starting at `address` -- same framing
+// as mbReadRegisters (FC03), separate function code. Added for the generic
+// REST API so callers can reach input registers too, not just holding regs.
+bool mbReadInputRegisters(uint16_t address, uint16_t count, uint16_t *regsOut, String &errMsg) {
+  if (!modbusClient.connected()) { errMsg = "not connected"; return false; }
+  if (count == 0) return true;
+
+  uint8_t req[12];
+  mbTransactionId++;
+  req[0] = mbTransactionId >> 8; req[1] = mbTransactionId & 0xFF;
+  req[2] = 0; req[3] = 0;
+  req[4] = 0; req[5] = 6;
+  req[6] = 1;
+  req[7] = 0x04;
+  req[8] = address >> 8; req[9] = address & 0xFF;
+  req[10] = count >> 8;  req[11] = count & 0xFF;
+  modbusClient.write(req, sizeof(req));
+
+  uint8_t hdr[8];
+  if (!mbReadExact(hdr, sizeof(hdr), MB_TIMEOUT_MS)) { errMsg = "timeout"; return false; }
+  uint8_t fc = hdr[7];
+  if (fc & 0x80) {
+    uint8_t exc = 0;
+    mbReadExact(&exc, 1, MB_TIMEOUT_MS);
+    errMsg = "exception " + String(exc);
+    return false;
+  }
+
+  uint8_t byteCount = 0;
+  if (!mbReadExact(&byteCount, 1, MB_TIMEOUT_MS)) { errMsg = "timeout(bytecount)"; return false; }
+  if (byteCount != count * 2) { errMsg = "unexpected byte count"; return false; }
+  uint8_t data[250];
   if (byteCount > sizeof(data)) { errMsg = "response too large"; return false; }
   if (!mbReadExact(data, byteCount, MB_TIMEOUT_MS)) { errMsg = "timeout(data)"; return false; }
 
@@ -265,6 +306,86 @@ bool mbWriteRegister(uint16_t address, uint16_t value, String &errMsg) {
   }
   uint8_t rest[4];
   mbReadExact(rest, sizeof(rest), MB_TIMEOUT_MS);
+  return true;
+}
+
+// Writes multiple coils in one request (FC15). `values` holds `count`
+// entries (0/1), max MAX_MULTI_COILS per call.
+static const int MAX_MULTI_COILS = 128;
+bool mbWriteMultipleCoils(uint16_t address, const uint8_t *values, uint16_t count, String &errMsg) {
+  if (!modbusClient.connected()) { errMsg = "not connected"; return false; }
+  if (count == 0 || count > MAX_MULTI_COILS) { errMsg = "count must be 1-" + String(MAX_MULTI_COILS); return false; }
+
+  uint8_t byteCount = (count + 7) / 8;
+  uint8_t coilBytes[MAX_MULTI_COILS / 8 + 1];
+  memset(coilBytes, 0, sizeof(coilBytes));
+  for (uint16_t i = 0; i < count; i++) if (values[i]) coilBytes[i / 8] |= (1 << (i % 8));
+
+  uint8_t req[7 + 6 + (MAX_MULTI_COILS / 8 + 1)];
+  uint16_t pduAfterFc = 2 + 2 + 1 + byteCount; // addr+qty+bytecount+data
+  uint16_t mbapLen = 1 + 1 + pduAfterFc;       // unitId+fc+rest
+  mbTransactionId++;
+  int p = 0;
+  req[p++] = mbTransactionId >> 8; req[p++] = mbTransactionId & 0xFF;
+  req[p++] = 0; req[p++] = 0;
+  req[p++] = mbapLen >> 8; req[p++] = mbapLen & 0xFF;
+  req[p++] = 1;
+  req[p++] = 0x0F;
+  req[p++] = address >> 8; req[p++] = address & 0xFF;
+  req[p++] = count >> 8;   req[p++] = count & 0xFF;
+  req[p++] = byteCount;
+  memcpy(req + p, coilBytes, byteCount); p += byteCount;
+  modbusClient.write(req, p);
+
+  uint8_t hdr[8];
+  if (!mbReadExact(hdr, sizeof(hdr), MB_TIMEOUT_MS)) { errMsg = "timeout"; return false; }
+  uint8_t fc = hdr[7];
+  if (fc & 0x80) {
+    uint8_t exc = 0;
+    mbReadExact(&exc, 1, MB_TIMEOUT_MS);
+    errMsg = "exception " + String(exc);
+    return false;
+  }
+  uint8_t rest2[4];
+  mbReadExact(rest2, sizeof(rest2), MB_TIMEOUT_MS); // echoed addr+qty, discarded
+  return true;
+}
+
+// Writes multiple holding registers in one request (FC16). `values` holds
+// `count` entries, max MAX_MULTI_REGS per call.
+static const int MAX_MULTI_REGS = 64;
+bool mbWriteMultipleRegisters(uint16_t address, const uint16_t *values, uint16_t count, String &errMsg) {
+  if (!modbusClient.connected()) { errMsg = "not connected"; return false; }
+  if (count == 0 || count > MAX_MULTI_REGS) { errMsg = "count must be 1-" + String(MAX_MULTI_REGS); return false; }
+
+  uint8_t byteCount = count * 2;
+  uint8_t req[7 + 6 + (MAX_MULTI_REGS * 2)];
+  uint16_t pduAfterFc = 2 + 2 + 1 + byteCount;
+  uint16_t mbapLen = 1 + 1 + pduAfterFc;
+  mbTransactionId++;
+  int p = 0;
+  req[p++] = mbTransactionId >> 8; req[p++] = mbTransactionId & 0xFF;
+  req[p++] = 0; req[p++] = 0;
+  req[p++] = mbapLen >> 8; req[p++] = mbapLen & 0xFF;
+  req[p++] = 1;
+  req[p++] = 0x10;
+  req[p++] = address >> 8; req[p++] = address & 0xFF;
+  req[p++] = count >> 8;   req[p++] = count & 0xFF;
+  req[p++] = byteCount;
+  for (uint16_t i = 0; i < count; i++) { req[p++] = values[i] >> 8; req[p++] = values[i] & 0xFF; }
+  modbusClient.write(req, p);
+
+  uint8_t hdr[8];
+  if (!mbReadExact(hdr, sizeof(hdr), MB_TIMEOUT_MS)) { errMsg = "timeout"; return false; }
+  uint8_t fc = hdr[7];
+  if (fc & 0x80) {
+    uint8_t exc = 0;
+    mbReadExact(&exc, 1, MB_TIMEOUT_MS);
+    errMsg = "exception " + String(exc);
+    return false;
+  }
+  uint8_t rest2[4];
+  mbReadExact(rest2, sizeof(rest2), MB_TIMEOUT_MS);
   return true;
 }
 

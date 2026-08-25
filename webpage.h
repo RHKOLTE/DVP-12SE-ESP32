@@ -6,6 +6,11 @@
   dvp_modbus_ui.py: connection bar, X/Y read-only indicator panels,
   M writable checkboxes, D writable registers, poll-status line, and a
   notify banner for the PLC -> app D216 handshake.
+
+  Every data call the page makes is device-key-gated on the ESP32 side
+  (see checkDeviceKey() in web_server.h). The page keeps the key in the
+  browser's localStorage, prompts for it the first time (or after a
+  rejection), and attaches it as an "X-Device-Key" header on every call.
 */
 
 const char MAIN_PAGE_HTML[] PROGMEM = R"HTMLPAGE(
@@ -105,6 +110,45 @@ const D_LABELS = Array.from({length:17}, (_,i)=>"D"+(200+i));
 let lastSeenNotifySeq = 0;
 let dWriteFocused = {}; // don't clobber a field the user is typing into
 
+// --- device key handling ---------------------------------------------
+function getDeviceKey() { return localStorage.getItem("dvp_device_key") || ""; }
+function setDeviceKey(k) { localStorage.setItem("dvp_device_key", k); }
+function promptForKey(message) {
+  const k = prompt(message || "Enter device key (default is 123456420 on a new device):");
+  if (k !== null && k.trim() !== "") { setDeviceKey(k.trim()); return true; }
+  return false;
+}
+function attachKey(baseUrl, baseOptions) {
+  // Attach the device key as a normal request parameter (query string for
+  // GET, form body for POST) rather than only a header -- ESP32's
+  // WebServer library silently drops arbitrary headers unless the sketch
+  // explicitly asks it to keep them, so a header-only approach is fragile.
+  const options = Object.assign({}, baseOptions || {});
+  const method = (options.method || "GET").toUpperCase();
+  const key = getDeviceKey();
+  let url = baseUrl;
+  if (method === "GET" || method === "HEAD") {
+    url += (url.indexOf("?") === -1 ? "?" : "&") + "key=" + encodeURIComponent(key);
+  } else {
+    let body = options.body || "";
+    body += (body.length ? "&" : "") + "key=" + encodeURIComponent(key);
+    options.body = body;
+    options.headers = Object.assign({ "Content-Type": "application/x-www-form-urlencoded" }, options.headers);
+  }
+  return { url, options };
+}
+async function authFetch(baseUrl, baseOptions) {
+  let { url, options } = attachKey(baseUrl, baseOptions);
+  let resp = await fetch(url, options);
+  if (resp.status === 401) {
+    if (promptForKey("Device key rejected. Enter the correct device key:")) {
+      ({ url, options } = attachKey(baseUrl, baseOptions));
+      resp = await fetch(url, options);
+    }
+  }
+  return resp;
+}
+
 function buildIndicatorPanel(containerId, labels) {
   const el = document.getElementById(containerId);
   el.innerHTML = labels.map(l =>
@@ -145,18 +189,18 @@ function doConnect() {
   const ip = document.getElementById("ip").value.trim();
   const port = document.getElementById("port").value.trim();
   document.getElementById("status").textContent = "Connecting...";
-  fetch("/connect", { method: "POST", headers: {"Content-Type":"application/x-www-form-urlencoded"},
-                       body: "ip=" + encodeURIComponent(ip) + "&port=" + encodeURIComponent(port) });
+  authFetch("/connect", { method: "POST", headers: {"Content-Type":"application/x-www-form-urlencoded"},
+                           body: "ip=" + encodeURIComponent(ip) + "&port=" + encodeURIComponent(port) });
 }
 
 function doDisconnect() {
-  fetch("/disconnect", { method: "POST" });
+  authFetch("/disconnect", { method: "POST" });
 }
 
 function onMToggle(label) {
   const checked = document.getElementById("chk_" + label).checked;
-  fetch("/write_m", { method: "POST", headers: {"Content-Type":"application/x-www-form-urlencoded"},
-                       body: "label=" + label + "&value=" + (checked ? "1" : "0") });
+  authFetch("/write_m", { method: "POST", headers: {"Content-Type":"application/x-www-form-urlencoded"},
+                           body: "label=" + label + "&value=" + (checked ? "1" : "0") });
 }
 
 function writeD(label) {
@@ -165,8 +209,8 @@ function writeD(label) {
   if (raw === "") { alert(label + ": enter a value to write first."); return; }
   const value = parseInt(raw, 10);
   if (isNaN(value) || value < 0 || value > 65535) { alert(label + ": enter an integer 0-65535."); return; }
-  fetch("/write_d", { method: "POST", headers: {"Content-Type":"application/x-www-form-urlencoded"},
-                       body: "label=" + label + "&value=" + value });
+  authFetch("/write_d", { method: "POST", headers: {"Content-Type":"application/x-www-form-urlencoded"},
+                           body: "label=" + label + "&value=" + value });
   input.value = "";
 }
 
@@ -175,7 +219,7 @@ function dismissNotify() {
 }
 
 function refresh() {
-  fetch("/data").then(r => r.json()).then(d => {
+  authFetch("/data").then(r => r.json()).then(d => {
     const statusEl = document.getElementById("status");
     statusEl.textContent = d.status;
     statusEl.className = "status " + (d.connected ? "connected" : "disconnected");
@@ -207,6 +251,7 @@ function refresh() {
   }).catch(() => {});
 }
 
+if (!getDeviceKey()) promptForKey();
 buildIndicatorPanel("xPanel", X_LABELS);
 buildIndicatorPanel("yPanel", Y_LABELS);
 buildMPanel();
@@ -234,6 +279,7 @@ const char CONFIG_PAGE_HTML[] PROGMEM = R"CFGPAGE(
   button.danger { border-color:#c0392b; background:#c0392b; }
   .box { border:1px solid #ddd; border-radius:8px; padding:14px; margin-bottom:14px; }
   a { color:#0d6efd; }
+  code { background:#f0f0f0; padding:1px 4px; border-radius:3px; }
 </style>
 </head>
 <body>
@@ -251,6 +297,20 @@ const char CONFIG_PAGE_HTML[] PROGMEM = R"CFGPAGE(
   </div>
 
   <div class="box">
+    <h2 style="font-size:1rem;margin:0 0 4px">Device key</h2>
+    <p style="font-size:0.85rem;color:#666">
+      Required for Wi-Fi/PLC changes, serial <code>SET_DT</code> commands, and
+      the REST API. Default on a new device is <code>123456420</code>.
+    </p>
+    <label>Current key</label>
+    <input type="text" id="curKey">
+    <label>New key (min 4 characters)</label>
+    <input type="text" id="newKey">
+    <button onclick="changeKey()">Change device key</button>
+    <span id="keyMsg"></span>
+  </div>
+
+  <div class="box">
     <h2 style="font-size:1rem;margin:0 0 4px">Wi-Fi</h2>
     <p style="font-size:0.85rem;color:#666">
       Device IP: __DEVICE_IP__ &middot; Wi-Fi SSID: __WIFI_SSID__
@@ -263,16 +323,70 @@ const char CONFIG_PAGE_HTML[] PROGMEM = R"CFGPAGE(
   </div>
 
 <script>
+function getDeviceKey() { return localStorage.getItem("dvp_device_key") || ""; }
+function setDeviceKey(k) { localStorage.setItem("dvp_device_key", k); }
+function promptForKey(message) {
+  const k = prompt(message || "Enter device key (default is 123456420 on a new device):");
+  if (k !== null && k.trim() !== "") { setDeviceKey(k.trim()); return true; }
+  return false;
+}
+function attachKey(baseUrl, baseOptions) {
+  // Attach the device key as a normal request parameter (query string for
+  // GET, form body for POST) rather than only a header -- ESP32's
+  // WebServer library silently drops arbitrary headers unless the sketch
+  // explicitly asks it to keep them, so a header-only approach is fragile.
+  const options = Object.assign({}, baseOptions || {});
+  const method = (options.method || "GET").toUpperCase();
+  const key = getDeviceKey();
+  let url = baseUrl;
+  if (method === "GET" || method === "HEAD") {
+    url += (url.indexOf("?") === -1 ? "?" : "&") + "key=" + encodeURIComponent(key);
+  } else {
+    let body = options.body || "";
+    body += (body.length ? "&" : "") + "key=" + encodeURIComponent(key);
+    options.body = body;
+    options.headers = Object.assign({ "Content-Type": "application/x-www-form-urlencoded" }, options.headers);
+  }
+  return { url, options };
+}
+async function authFetch(baseUrl, baseOptions) {
+  let { url, options } = attachKey(baseUrl, baseOptions);
+  let resp = await fetch(url, options);
+  if (resp.status === 401) {
+    if (promptForKey("Device key rejected. Enter the correct device key:")) {
+      ({ url, options } = attachKey(baseUrl, baseOptions));
+      resp = await fetch(url, options);
+    }
+  }
+  return resp;
+}
+
 function saveCfg() {
   const ip = document.getElementById("ip").value.trim();
   const port = document.getElementById("port").value.trim();
-  fetch("/connect", { method: "POST", headers: {"Content-Type":"application/x-www-form-urlencoded"},
-                       body: "ip=" + encodeURIComponent(ip) + "&port=" + encodeURIComponent(port) + "&save_only=1" })
+  authFetch("/connect", { method: "POST", headers: {"Content-Type":"application/x-www-form-urlencoded"},
+                           body: "ip=" + encodeURIComponent(ip) + "&port=" + encodeURIComponent(port) + "&save_only=1" })
     .then(() => { document.getElementById("saveMsg").textContent = " Saved."; });
 }
+
+function changeKey() {
+  const cur = document.getElementById("curKey").value.trim();
+  const nk = document.getElementById("newKey").value.trim();
+  if (!cur || !nk) { document.getElementById("keyMsg").textContent = " Enter both fields."; return; }
+  // Uses the current key directly as the auth token for this one call --
+  // deliberate, so changing the key doesn't depend on what's cached in
+  // this browser.
+  fetch("/api/change_key", { method: "POST", headers: {"Content-Type":"application/x-www-form-urlencoded"},
+                             body: "key=" + encodeURIComponent(cur) + "&newkey=" + encodeURIComponent(nk) })
+    .then(r => r.json()).then(d => {
+      if (d.ok) { setDeviceKey(nk); document.getElementById("keyMsg").textContent = " Changed."; }
+      else { document.getElementById("keyMsg").textContent = " " + (d.error || "failed"); }
+    });
+}
+
 function resetWifi() {
   if (!confirm("This will erase the saved Wi-Fi network and reboot. Continue?")) return;
-  fetch("/resetwifi", { method: "POST" }).then(() => {
+  authFetch("/resetwifi", { method: "POST" }).then(() => {
     alert("Rebooting into setup mode. Connect to the DVP-ESP32-Setup access point.");
   });
 }

@@ -3,14 +3,27 @@
   web_server.h
   ------------
   Synchronous WebServer (ESP32 core) exposing:
-    GET  /            main control panel page
-    GET  /config       settings page (default PLC ip/port, Wi-Fi reset)
-    GET  /data          JSON snapshot of X/Y/M/D + connection/poll status
-    POST /connect        body: ip=...&port=...  (also used by settings save)
-    POST /disconnect
-    POST /write_m         body: label=M3&value=1
-    POST /write_d         body: label=D201&value=1234
-    POST /resetwifi        erases saved Wi-Fi creds and reboots into setup mode
+    GET  /            main control panel page (unauthenticated shell --
+                        the page itself prompts for the device key and
+                        attaches it to every call it makes)
+    GET  /config       settings page (same -- shell is open, actions gated)
+    GET  /data          JSON snapshot of X/Y/M/D + connection/poll status  [key required]
+    POST /connect        body: key=...&ip=...&port=...                     [key required]
+    POST /disconnect      body: key=...                                    [key required]
+    POST /write_m         body: key=...&label=M3&value=1                   [key required]
+    POST /write_d         body: key=...&label=D201&value=1234              [key required]
+    POST /resetwifi        body: key=...                                   [key required]
+
+  Plus a generic REST API for external clients (Node-RED, SCADA, curl) --
+  see rest_api.h for the full /api/... route list (also key-gated).
+
+  Device key
+  ----------
+  Every data-bearing/action route above, plus every /api/... route, requires
+  the device key -- either as header "X-Device-Key: <key>" or as a normal
+  request parameter "key=<key>" (query string on GET, form field on POST).
+  New devices default to "123456420" until changed (see config.h and the
+  SET_DT <key> KEY <newkey> serial command / POST /api/change_key).
 */
 
 #include <WebServer.h>
@@ -19,6 +32,17 @@
 
 WebServer server(80);
 extern WiFiManager wm; // defined in the main .ino
+
+static bool checkDeviceKey() {
+  String key;
+  if (server.hasHeader("X-Device-Key")) key = server.header("X-Device-Key");
+  else if (server.hasArg("key")) key = server.arg("key");
+  return key.length() > 0 && key == g_deviceKey;
+}
+
+static void sendAuthError() {
+  server.send(401, "application/json", "{\"ok\":false,\"error\":\"invalid or missing device key\"}");
+}
 
 static String htmlWithConfig(const char *tmplProgmem) {
   String html = String((const __FlashStringHelper *)tmplProgmem);
@@ -39,6 +63,8 @@ void handleConfigPage() {
 }
 
 void handleData() {
+  if (!checkDeviceKey()) { sendAuthError(); return; }
+
   int8_t xState[XY_LABEL_COUNT], yState[XY_LABEL_COUNT];
   bool mState[M_COUNT], mValid;
   uint16_t dState[D_COUNT]; bool dValid;
@@ -90,6 +116,8 @@ void handleData() {
 }
 
 void handleConnect() {
+  if (!checkDeviceKey()) { sendAuthError(); return; }
+
   String ip = server.hasArg("ip") ? server.arg("ip") : g_plcIp;
   uint16_t port = server.hasArg("port") ? (uint16_t)server.arg("port").toInt() : g_plcPort;
   ip.trim();
@@ -108,11 +136,13 @@ void handleConnect() {
 }
 
 void handleDisconnect() {
+  if (!checkDeviceKey()) { sendAuthError(); return; }
   g_disconnectRequested = true;
   server.send(200, "application/json", "{\"ok\":true}");
 }
 
 void handleWriteM() {
+  if (!checkDeviceKey()) { sendAuthError(); return; }
   if (!server.hasArg("label") || !server.hasArg("value")) { server.send(400, "text/plain", "missing args"); return; }
   String label = server.arg("label");
   bool value = server.arg("value").toInt() != 0;
@@ -123,6 +153,7 @@ void handleWriteM() {
 }
 
 void handleWriteD() {
+  if (!checkDeviceKey()) { sendAuthError(); return; }
   if (!server.hasArg("label") || !server.hasArg("value")) { server.send(400, "text/plain", "missing args"); return; }
   String label = server.arg("label");
   long v = server.arg("value").toInt();
@@ -134,6 +165,7 @@ void handleWriteD() {
 }
 
 void handleResetWifi() {
+  if (!checkDeviceKey()) { sendAuthError(); return; }
   server.send(200, "application/json", "{\"ok\":true}");
   delay(300);
   wm.resetSettings();
@@ -141,7 +173,28 @@ void handleResetWifi() {
   ESP.restart();
 }
 
+// POST /api/change_key   body: key=<current key>&newkey=<new key>
+// "key" doubles as both the auth check (must match the current key) and
+// the thing being changed once verified -- same pattern as SET_DT <key> KEY <newkey>.
+void handleChangeKey() {
+  if (!checkDeviceKey()) { sendAuthError(); return; }
+  if (!server.hasArg("newkey")) { server.send(400, "application/json", "{\"ok\":false,\"error\":\"missing newkey\"}"); return; }
+  String newKey = server.arg("newkey");
+  newKey.trim();
+  if (newKey.length() < 4) { server.send(400, "application/json", "{\"ok\":false,\"error\":\"key must be at least 4 characters\"}"); return; }
+  saveDeviceKey(newKey);
+  server.send(200, "application/json", "{\"ok\":true}");
+}
+
+#include "rest_api.h" // generic /api/... routes; needs handleData/handleWriteM/handleWriteD/checkDeviceKey above
+
 void setupWebServer() {
+  // ESP32 WebServer ignores arbitrary request headers unless told to keep
+  // them -- without this, server.hasHeader("X-Device-Key") is always
+  // false and header-based auth silently fails on every request.
+  static const char *HEADER_KEYS[] = {"X-Device-Key"};
+  server.collectHeaders(HEADER_KEYS, 1);
+
   server.on("/", HTTP_GET, handleRoot);
   server.on("/config", HTTP_GET, handleConfigPage);
   server.on("/data", HTTP_GET, handleData);
@@ -150,5 +203,7 @@ void setupWebServer() {
   server.on("/write_m", HTTP_POST, handleWriteM);
   server.on("/write_d", HTTP_POST, handleWriteD);
   server.on("/resetwifi", HTTP_POST, handleResetWifi);
+  server.on("/api/change_key", HTTP_POST, handleChangeKey);
+  setupRestApi();
   server.begin();
 }
